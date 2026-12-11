@@ -1,0 +1,6 @@
+farmer_id,region,crop,farm_size_hectares,harvest_kg
+F001,Region A,Maize,2.5,1200
+F002,Region B,Rice,1.8,950
+F003,Region A,Beans,3.0,1500
+F004,Region C,Wheat,2.2,1100
+F005,Region B,Potatoes,1.5,800
