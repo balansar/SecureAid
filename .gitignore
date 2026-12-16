@@ -1,0 +1,8 @@
+# Backups, logs and restored files can contain sensitive records.
+# They must never be committed to Git or pushed to GitHub.
+backups/
+logs/
+restored/
+*.tar.gz
+*.tar.gz.sha256
+.incomplete.*
