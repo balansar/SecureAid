@@ -16,7 +16,8 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 STAGING=""
 cleanup() {
-    if [[ -n $STAGING && -d $STAGING ]]; then
+    # Only ever delete our own hidden staging folder, never a link.
+    if [[ -n $STAGING && $STAGING == "$RESTORE_DIR"/.incomplete.* && -d $STAGING && ! -L $STAGING ]]; then
         rm -rf -- "$STAGING"
     fi
 }
@@ -146,7 +147,8 @@ main() {
         die "$EXIT_PRECONDITION" "Cannot create restore folder: $RESTORE_DIR"
     [[ -w $RESTORE_DIR ]] || die "$EXIT_PRECONDITION" "Restore folder is not writable: $RESTORE_DIR"
     make_private "$RESTORE_DIR"
-    STAGING=$(mktemp -d -- "$RESTORE_DIR/.incomplete.XXXXXX")
+    STAGING=$(mktemp -d -- "$RESTORE_DIR/.incomplete.XXXXXX") ||
+        die "$EXIT_PRECONDITION" "Cannot create a staging folder in $RESTORE_DIR (disk full, quota or no permission?). Nothing was restored."
 
     local extract_list=()
     if (( ${#members[@]} > 0 )); then
@@ -173,13 +175,14 @@ main() {
     if (( in_place == 0 )); then
         # --- 5a. Safe mode: keep restored files in their own new folder ----------
         local base final n=1
-        base="$RESTORE_DIR/$(basename -- "$BACKUP_FILE" .tar.gz)_restored_$(date '+%Y-%m-%d_%H-%M-%S')"
+        base="$RESTORE_DIR/$(basename -- "$BACKUP_FILE" .tar.gz)_restored_$(date -u '+%Y-%m-%d_%H-%M-%S')"
         final=$base
         while [[ -e $final ]]; do
             n=$((n + 1))
             final="${base}_$n"
         done
-        mv -- "$STAGING" "$final"
+        move_no_clobber "$STAGING" "$final" ||
+            die "$EXIT_ERROR" "Could not move the restored files to $final (the name was taken meanwhile). Nothing was overwritten. Please try again."
         STAGING=""
         info "Files restored to: $final"
         info "Your current files were NOT changed. Compare them, then copy back what you need."
@@ -197,6 +200,20 @@ main() {
         die "$EXIT_PRECONDITION" "This backup is not of '$src_name' (SOURCE_DIR). Restore it without --in-place instead."
     fi
 
+    # Never write through a symbolic link: SOURCE_DIR itself, and every folder
+    # between SOURCE_DIR and each file, must be a real folder (review item P-4).
+    [[ ! -L $SOURCE_DIR ]] ||
+        die "$EXIT_INTEGRITY" "SOURCE_DIR is a symbolic link: $SOURCE_DIR. Refusing to restore in place; restore without --in-place instead."
+    local f d
+    while IFS= read -r -d '' f; do
+        d=$(dirname -- "$f")
+        while [[ $d != . && $d != / ]]; do
+            [[ ! -L $target_parent/$d ]] ||
+                die "$EXIT_INTEGRITY" "$target_parent/$d is a symbolic link. Refusing to restore in place, because files could be written outside $SOURCE_DIR. Nothing was changed."
+            d=$(dirname -- "$d")
+        done
+    done < <(cd -- "$STAGING" && find "$src_name" -type f -print0)
+
     if (( assume_yes == 0 )); then
         if [[ ! -t 0 ]]; then
             die "$EXIT_USAGE" "--in-place needs confirmation. Run it in a terminal, or add --yes."
@@ -211,16 +228,18 @@ main() {
         fi
     fi
 
-    # Safety backup, so the in-place restore itself can be undone.
+    # Safety backup, so the in-place restore itself can be undone. It skips
+    # retention, so it can never delete the backup being restored (C-8).
     if [[ -d $SOURCE_DIR && -n $(find "$SOURCE_DIR" -type f -print -quit) ]]; then
         info "Taking a safety backup of the current files first..."
-        "$SECUREAID_SCRIPTS/backup.sh" >/dev/null ||
+        local safety
+        safety=$("$SECUREAID_SCRIPTS/backup.sh" --no-retention) ||
             die "$EXIT_ERROR" "Safety backup failed, so nothing was overwritten."
+        info "Safety backup saved: $safety"
     else
         info "$SOURCE_DIR is missing or empty, so there is nothing to back up first."
     fi
 
-    local f
     while IFS= read -r -d '' f; do
         mkdir -p -- "$target_parent/$(dirname -- "$f")"
         # --remove-destination: replace the file itself, never follow a link

@@ -19,7 +19,7 @@ from inside the `SecureAid` folder.
    ```bash
    tests/run-tests.sh
    ```
-   You should see `Result: 48 passed, 0 failed`.
+   You should see `Result: 99 passed, 0 failed`.
 
 ## 2. Making a backup
 
@@ -34,7 +34,12 @@ This creates two files in `backups/`:
 | `secureaid_2026-12-11_14-30-05.tar.gz` | The backup: a compressed copy of your folder |
 | `secureaid_2026-12-11_14-30-05.tar.gz.sha256` | Its "fingerprint", used to detect damage |
 
-The name tells you exactly when the backup was made (year-month-day, hour-minute-second).
+The name tells you exactly when the backup was made (year-month-day, hour-minute-second),
+in **UTC** (universal time), so daylight-saving changes cannot make a newer backup look older.
+Backups made before this change used local time, so their names may be a few hours
+different from the newer ones. If the computer's clock is behind the newest backup,
+the backup is still made, but a warning tells you to check the date and time.
+An existing backup is never overwritten: if the name is taken, the script stops (exit 1).
 
 ## 3. Checking backups
 
@@ -93,6 +98,10 @@ scripts/restore.sh --in-place latest sample-data/farmers.csv
 ```
 SecureAid first makes a safety backup of your current files, then asks you to
 type `YES`. If you change your mind, the safety backup lets you undo it.
+The safety backup never deletes old backups (it skips the `KEEP_BACKUPS` clean-up),
+so the backup you are restoring from is always kept. Old backups are tidied up at the
+next normal backup. In-place restore refuses (exit 4) if `SOURCE_DIR` or any folder
+inside it has been replaced by a symbolic link, so files cannot be written elsewhere.
 
 Every restore is checked automatically: the backup's fingerprint is verified
 before anything is extracted, and every restored file is compared with its
@@ -130,7 +139,7 @@ its `.sha256` file, then run `scripts/verify.sh /path/to/the/copy.tar.gz`.
 | 0 | Success | Nothing |
 | 1 | Unexpected problem | Read the message and `logs/secureaid.log` |
 | 2 | Command typed incorrectly | Run the script with `--help` |
-| 3 | Setup problem (missing folder, no space, USB drive not connected, bad settings) | Fix the problem described in the message |
+| 3 | Setup problem (missing folder, no space, USB drive not connected, bad or overlapping folder settings, work folder cannot be created) | Fix the problem described in the message |
 | 4 | Integrity problem: a backup is damaged, changed, or unsafe | Do **not** use that backup; try an older one and investigate |
 
 ## 8. Security notes
@@ -144,6 +153,10 @@ its `.sha256` file, then run `scripts/verify.sh /path/to/the/copy.tar.gz`.
 - **Checksums detect damage, not determined attackers.** Someone who can change
   both a backup and its `.sha256` file could hide their change. Keeping an
   off-site copy protects against this.
+- **Folder settings are checked.** `SOURCE_DIR`, `BACKUP_DIR`, `LOG_DIR` and
+  `RESTORE_DIR` must not be the same folder or inside each other (checked both as
+  written and with links followed). `SOURCE_DIR` must not be `/`, your home folder,
+  the SecureAid folder or its `scripts/` folder.
 - **Never commit backups to Git.** The `.gitignore` file prevents this by default.
 - **Use test data for practice.** Use only the fictional records in
   `sample-data/` when learning or testing.

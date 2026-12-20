@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # backup.sh - create a timestamped, SHA-256-verified backup of SOURCE_DIR.
 #
-# Usage: scripts/backup.sh
+# Usage: scripts/backup.sh [--no-retention]
 #
 # Result (in BACKUP_DIR):
 #   secureaid_YYYY-MM-DD_HH-MM-SS.tar.gz         the backup
@@ -13,8 +13,9 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 WORK_DIR=""
 cleanup() {
-    # Remove the unfinished work folder if the script stops early.
-    if [[ -n $WORK_DIR && -d $WORK_DIR ]]; then
+    # Remove the unfinished work folder if the script stops early, but only if
+    # it really is one of our own hidden work folders (never a link).
+    if [[ -n $WORK_DIR && $WORK_DIR == "$BACKUP_DIR"/.incomplete.* && -d $WORK_DIR && ! -L $WORK_DIR ]]; then
         rm -rf -- "$WORK_DIR"
     fi
 }
@@ -22,11 +23,16 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-Usage: backup.sh
+Usage: backup.sh [--no-retention]
 
 Creates a timestamped backup of SOURCE_DIR (see secureaid.conf), records its
 SHA-256 checksum, verifies it, and removes backups older than the newest
 KEEP_BACKUPS.
+
+--no-retention  keep all existing backups this time (used for the safety
+                backup taken before an in-place restore, so the backup being
+                restored is never deleted). Old backups are tidied up at the
+                next normal backup.
 EOF
 }
 
@@ -59,12 +65,15 @@ apply_retention() {
 }
 
 main() {
-    if (( $# > 0 )); then
+    local retention=1
+    while (( $# > 0 )); do
         case $1 in
             -h | --help) usage; exit 0 ;;
+            --no-retention) retention=0 ;;
             *) usage >&2; exit "$EXIT_USAGE" ;;
         esac
-    fi
+        shift
+    done
 
     load_config
     require_commands tar gzip sha256sum flock df du find sort xargs awk mktemp
@@ -102,20 +111,30 @@ main() {
     # --- Choose a unique timestamped name ---------------------------------------
     local ts name attempt
     for attempt in 1 2 3; do
-        ts=$(date '+%Y-%m-%d_%H-%M-%S')
+        ts=$(date -u '+%Y-%m-%d_%H-%M-%S')
         name="${BACKUP_PREFIX}${ts}.tar.gz"
         [[ -e $BACKUP_DIR/$name ]] || break
         sleep 1   # a backup was already made this second
     done
-    [[ ! -e $BACKUP_DIR/$name ]] ||
+    [[ ! -e $BACKUP_DIR/$name && ! -e $BACKUP_DIR/$name.sha256 ]] ||
         die "$EXIT_ERROR" "A backup named $name already exists. Please try again."
+
+    # If the clock is behind the newest backup (clock changed or wrong), the
+    # new backup will sort as older. It is still made and never removed by
+    # retention, but "latest" will not pick it, so tell the user.
+    local newest_existing
+    newest_existing=$(list_backups | tail -n 1)
+    if [[ -n $newest_existing && $(basename -- "$newest_existing") > "$name" ]]; then
+        warn "The system clock (UTC) is earlier than the newest existing backup ($(basename -- "$newest_existing")). This backup will not be treated as 'latest'. Please check the date and time settings."
+    fi
 
     info "Starting backup of $SOURCE_DIR"
 
     # Everything is built in a hidden work folder first. Only a finished and
     # verified backup is moved into place, so a crash or power cut never
     # leaves a half-written file that looks like a real backup.
-    WORK_DIR=$(mktemp -d -- "$BACKUP_DIR/.incomplete.XXXXXX")
+    WORK_DIR=$(mktemp -d -- "$BACKUP_DIR/.incomplete.XXXXXX") ||
+        die "$EXIT_PRECONDITION" "Cannot create a work folder in $BACKUP_DIR (disk full, quota or no permission?). Nothing was backed up."
 
     # --- Decide what to include ---------------------------------------------------
     # Only regular files and folders are backed up. Symbolic links and special
@@ -149,15 +168,22 @@ main() {
 
     make_private "$WORK_DIR/$name" "$WORK_DIR/$name.sha256"
 
-    mv -- "$WORK_DIR/$name" "$BACKUP_DIR/$name"
-    mv -- "$WORK_DIR/$name.sha256" "$BACKUP_DIR/$name.sha256"
+    # Never overwrite an existing file, even if one appeared since the check.
+    move_no_clobber "$WORK_DIR/$name" "$BACKUP_DIR/$name" ||
+        die "$EXIT_ERROR" "A backup named $name appeared while this backup was being made. Nothing was overwritten. Please try again."
+    move_no_clobber "$WORK_DIR/$name.sha256" "$BACKUP_DIR/$name.sha256" ||
+        die "$EXIT_ERROR" "Could not save the checksum file $name.sha256 (the name is already taken). The backup $name cannot be verified; please check $BACKUP_DIR."
 
     local size
     size=$(du -h -- "$BACKUP_DIR/$name" | cut -f1)
     info "Backup complete: $BACKUP_DIR/$name ($file_count file(s), $size)"
 
     # Old backups are removed only AFTER the new one is safely in place.
-    apply_retention "$name"
+    if (( retention == 1 )); then
+        apply_retention "$name"
+    else
+        info "Retention skipped for this backup (--no-retention). Old backups will be tidied up at the next normal backup."
+    fi
 
     printf '%s\n' "$BACKUP_DIR/$name"
 }

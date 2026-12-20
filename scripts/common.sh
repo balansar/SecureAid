@@ -27,7 +27,8 @@ SECUREAID_SCRIPTS="$SECUREAID_ROOT/scripts"
 # SECUREAID_CONF lets you (or the test suite) use a different settings file.
 CONF_FILE="${SECUREAID_CONF:-$SECUREAID_ROOT/secureaid.conf}"
 
-# Backup names look like: secureaid_2026-12-11_14-30-05.tar.gz
+# Backup names look like: secureaid_2026-12-11_14-30-05.tar.gz (UTC time, so
+# daylight-saving changes cannot make a newer backup sort as older).
 readonly BACKUP_PREFIX="secureaid_"
 readonly BACKUP_GLOB='secureaid_????-??-??_??-??-??.tar.gz'
 readonly BACKUP_REGEX='^secureaid_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.tar\.gz$'
@@ -86,6 +87,53 @@ _abs_path() {
     esac
 }
 
+# Normalise a folder setting: make it absolute and remove "." and "..", but
+# keep symbolic links as written (so they can still be detected later).
+_norm_path() {
+    realpath -m -s -- "$(_abs_path "$1")"
+}
+
+# _same_or_inside A B - succeed if folder A is B itself or inside B.
+_same_or_inside() {
+    [[ $2 == / || $1 == "$2" || $1 == "$2"/* ]]
+}
+
+# Refuse dangerous or overlapping folder settings (review items C-9, P-8).
+# Each pair is compared twice: as written (".." removed) and with symbolic
+# links resolved, so neither ".." nor a link can hide an overlap.
+_check_folder_settings() {
+    local names=(SOURCE_DIR BACKUP_DIR LOG_DIR RESTORE_DIR) n i j a b form pa pb
+    local -A real=()
+    for n in "${names[@]}"; do
+        real[$n]=$(realpath -m -- "${!n}") || die "$EXIT_PRECONDITION" "Cannot resolve the $n setting: ${!n}"
+    done
+
+    if [[ $SOURCE_DIR == / || ${real[SOURCE_DIR]} == / ]]; then
+        die "$EXIT_PRECONDITION" "SOURCE_DIR must not be the root folder (/)."
+    fi
+    if [[ -n ${HOME:-} && ( $SOURCE_DIR == "${HOME%/}" || ${real[SOURCE_DIR]} == "$(realpath -m -- "$HOME")" ) ]]; then
+        die "$EXIT_PRECONDITION" "SOURCE_DIR must not be your home folder ($HOME). Choose the specific folder to back up."
+    fi
+    if _same_or_inside "$SECUREAID_ROOT" "${real[SOURCE_DIR]}" || _same_or_inside "$SECUREAID_ROOT" "$SOURCE_DIR"; then
+        die "$EXIT_PRECONDITION" "SOURCE_DIR must not be the SecureAid project folder or a folder that contains it: $SOURCE_DIR"
+    fi
+    if _same_or_inside "${real[SOURCE_DIR]}" "$SECUREAID_SCRIPTS" || _same_or_inside "$SOURCE_DIR" "$SECUREAID_SCRIPTS"; then
+        die "$EXIT_PRECONDITION" "SOURCE_DIR must not be the SecureAid scripts folder: $SOURCE_DIR"
+    fi
+
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        for ((j = i + 1; j < ${#names[@]}; j++)); do
+            a=${names[i]} b=${names[j]}
+            for form in written resolved; do
+                if [[ $form == written ]]; then pa=${!a} pb=${!b}; else pa=${real[$a]} pb=${real[$b]}; fi
+                if _same_or_inside "$pa" "$pb" || _same_or_inside "$pb" "$pa"; then
+                    die "$EXIT_PRECONDITION" "Folder settings overlap: $a ($pa) and $b ($pb) must not be the same folder or inside each other."
+                fi
+            done
+        done
+    done
+}
+
 # Warn if other users could change the settings file (they could redirect
 # backups somewhere else).
 _check_config_permissions() {
@@ -138,10 +186,11 @@ load_config() {
     [[ $MIN_FREE_MB =~ ^[0-9]+$ ]] ||
         die "$EXIT_PRECONDITION" "MIN_FREE_MB must be a whole number (got '$MIN_FREE_MB')."
 
-    SOURCE_DIR=$(_abs_path "$SOURCE_DIR")
-    BACKUP_DIR=$(_abs_path "$BACKUP_DIR")
-    LOG_DIR=$(_abs_path "$LOG_DIR")
-    RESTORE_DIR=$(_abs_path "$RESTORE_DIR")
+    for name in SOURCE_DIR BACKUP_DIR LOG_DIR RESTORE_DIR; do
+        printf -v "$name" '%s' "$(_norm_path "${!name}")" ||
+            die "$EXIT_PRECONDITION" "Cannot understand the $name setting: ${!name}"
+    done
+    _check_folder_settings
 
     mkdir -p -- "$LOG_DIR" 2>/dev/null ||
         die "$EXIT_PRECONDITION" "Cannot create log folder: $LOG_DIR"
@@ -187,6 +236,17 @@ acquire_lock() {
         die "$EXIT_PRECONDITION" "Cannot create lock file: $lock_file"
     flock -n "$LOCK_FD" ||
         die "$EXIT_PRECONDITION" "Another SecureAid backup is already running. Try again later."
+}
+
+# move_no_clobber SRC DST - move SRC to exactly DST, never overwriting or moving
+# into an existing file or folder (review item P-3). Returns 1 if DST is taken.
+move_no_clobber() {
+    local src=$1 dst=$2
+    if [[ -e $dst || -L $dst ]]; then
+        return 1
+    fi
+    mv -T -n -- "$src" "$dst" 2>/dev/null || return 1
+    [[ ! -e $src && ! -L $src && -e $dst ]]
 }
 
 # --- Backups -------------------------------------------------------------------------
